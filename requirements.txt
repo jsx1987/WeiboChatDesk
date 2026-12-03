@@ -6,3 +6,4 @@ websocket-client>=1.7
 imageio-ffmpeg>=0.5
 Pillow>=10
 pillow-heif>=0.16
+playwright>=1.45      # 扫码登录 / 自动续签 Cookie（驱动本机 Edge 或 Chrome，无需 playwright install）

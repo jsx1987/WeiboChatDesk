@@ -1,8 +1,9 @@
 # 在 macOS 上运行 WeiboChatDesk https://github.com/jerrywang95/weiboChatDesk
 
 原项目只提供 Windows 的 `.bat` 启动脚本。本目录记录让它在 Mac 上跑起来所做的修复，
-以及一个菜单栏启动器和滚动保留（只留最近 N 天）功能。问题 1–3 没有修改项目源码；
-问题 4（时间显示改为北京时间）和第三节（滚动保留）修改了项目源码，改动清单见第七节。
+以及菜单栏启动器、滚动保留（只留最近 N 天）、Cookie 主站扫码 + 自动续签。问题 1–3 没有修改
+项目源码；问题 4（北京时间）、第三节（滚动保留）、第四节（Cookie 续签）修改了项目源码，
+改动清单见第八节。
 
 代码与运行目录：`/Users/liuxue/Documents/GitHub/WeiboChatDesk`（分支 `mac-support`）。
 
@@ -15,15 +16,19 @@
 | 菜单项 | 作用 |
 |---|---|
 | 状态：… | 未运行 / 等待端口释放 / 启动中 / 运行中 · 实时推送已连接 / 已退出（代码 N） |
-| 启动服务 | 拉起后台服务，服务会自动打开浏览器；端口未释放时自动等待（最长 90 秒） |
+| 启动服务 | 拉起后台服务，服务会自动打开浏览器（装了 Edge 就用 Edge）；端口未释放时自动等待（最长 90 秒） |
 | 停止服务 | 发送 Ctrl+C 信号，让服务正常收尾 |
-| 打开界面 | 浏览器打开 `http://127.0.0.1:8766/` |
+| 打开界面 | 用 **Edge** 打开 `http://127.0.0.1:8766/`；没装 Edge 就用系统默认浏览器 |
+| 扫码登录… | 弹出浏览器窗口，用微博 App 扫码，保存长期登录态（见第四节） |
+| 立即续签 Cookie | 用保存的登录态马上续签一次 |
+| 粘贴新 Cookie… | 兜底：弹窗粘贴 Cookie，验证通过才保存；不用重启，实时连接会立即重连 |
 | 查看日志 | 用「控制台」打开 `data/logs/server.log` |
 | 退出（并停止服务） | 先停服务，再退出菜单栏图标 |
 
 图标含义：
 
 - `●` 运行中，实时推送已连接
+- `⚠` Cookie 已过期（正在自动续签），或需要扫码登录；同时弹系统通知
 - `◑` 运行中，但实时推送未连接（状态行会显示错误原因）
 - `◐` 正在启动 / 停止 / 等待端口
 - `○` 未运行
@@ -220,12 +225,119 @@
 .venv/bin/python -m unittest tests.test_retention -v
 ```
 
-全量测试 221 项，219 项通过。失败的 2 项（`test_file_messages` 的文件名显示）在未修改的代码上
+全量测试 237 项，235 项通过。失败的 2 项（`test_file_messages` 的文件名显示）在未修改的代码上
 同样失败，原因是测试里写死了 Windows 路径（`C:\m\files\...`），属于项目原有问题。
 
 ---
 
-## 四、命令行启动（不用菜单栏时）
+## 四、Cookie 过期：主站扫码 + 自动续签
+
+### 问题
+
+群聊接口（`api.weibo.com`）没有独立的 token，用的就是浏览器 Cookie（`SUB` 等）。之前的
+Cookie 是从浏览器里复制的，工具和 Edge 实际上**共用同一个登录会话**（实测两边的 `SUB` 完全相同）。
+Edge 那边一续期或重新登录，工具手里那份就会失效（错误码 21301），有一份只用了约 4 小时就失效了。
+
+### 方案
+
+给工具一个**独立的登录会话**：在微博主站扫码登录，保存长期凭证，之后自动续签。
+
+1. **一次性扫码**：Playwright 驱动本机 Edge 打开 `weibo.com` 登录页，用微博 App 扫码。登录成功后，
+   完整登录态（含 `passport.weibo.com` 下的根令牌 `SRT`/`SRF`）保存为 Playwright
+   `storage_state`，存在 `data/auth/weibo_state.json`（权限 600，已被 gitignore）。
+2. **取群聊 Cookie**：从登录态里挑出会发给 `api.weibo.com` 的 Cookie（`SUB`/`SUBP`/`ALF`/`SCF` 等），
+   验证后写入数据库。
+3. **自动续签**：无界面加载登录态，**先删掉旧的 `SUB`/`SUBP`** 再打开主站，主站会用根令牌重新签发。
+   续签时根令牌也会一起刷新，所以正常情况下**不用再扫码**。
+4. **根令牌也失效时**：菜单栏显示 `⚠ 需要扫码登录`，重新扫一次即可。
+
+### 实测结果（2026-12-03）
+
+| 凭证 | 有效期 |
+|---|---|
+| `SUB` / `SUBP`（`.weibo.com`，群聊用） | **1 年**（到 2027-12-03） |
+| `SRT` / `SRF`（`passport.weibo.com`，根令牌） | 约 13 个月（到 2028-01-07），**每次续签都会刷新** |
+| `ALF` | 30 天，每次续签都会刷新 |
+
+- 群聊接口认主站签发的 `SUB` ✅
+- 删掉 `SUB` 后无界面续签，拿到了新的 `SUB` ✅
+- 续签后旧的 `SUB` 依然有效，正在跑的服务不会被挤下线 ✅
+- 和日常使用的 Edge 互不影响：Playwright 用的是临时配置，不读也不改 Edge 里的 Cookie，不碰钥匙串 ✅
+
+### 配置（`config.json`，不提交）
+
+```json
+"cookie_auto_renew": true     // 默认 false（原行为）；开启前需要先扫码登录一次
+```
+
+### 看门狗（服务内的后台任务）
+
+| 时机 | 动作 |
+|---|---|
+| 每 12 小时 | 检查 Cookie 写入了多久，**满 5 天就续签**（没有写入时间记录时也续签一次） |
+| 实时连接报 Cookie 过期 | 立即续签，失败的话每 30 分钟重试；菜单栏显示 `⚠` 并弹通知 |
+| 续签成功 | 验证后写库，实时连接**立即重连**，重连后自动补抓断线期间的消息 |
+| 根令牌失效 | 状态记为 `need_login`，菜单栏显示 `⚠ 需要扫码登录` |
+
+### 使用
+
+菜单栏：
+
+| 菜单项 | 作用 |
+|---|---|
+| 扫码登录… | 弹出浏览器窗口扫码（服务没在跑也能用）；成功后写库，服务在跑的话会让实时连接立即重连 |
+| 立即续签 Cookie | 马上用保存的登录态续签一次，弹窗显示结果 |
+| 粘贴新 Cookie… | 兜底：手动粘贴 Cookie，验证通过才保存 |
+
+命令行：
+
+```bash
+.venv/bin/python scripts/renew_cookie.py --login     # 扫码登录
+.venv/bin/python scripts/renew_cookie.py --renew     # 手动续签
+.venv/bin/python scripts/renew_cookie.py --status    # 查看各凭证的过期时间
+```
+
+根令牌失效需要重新扫码时，建议先备份旧的登录态：
+`cp data/auth/weibo_state.json data/auth/weibo_state.json.bak`。
+
+### 安全约束
+
+- **先验证再写入**：用 `query_primary_info` 验证，网络错误自动重试 2 次；验证失败就保留原 Cookie。
+- **账号绑定**：第一次写入时会记下 uid（`config` 表的 `cookie_uid`），之后**其他账号的 Cookie 一律拒绝写入**。
+- 根令牌只保存在 `data/auth/weibo_state.json` 里，**不会写进群聊 Cookie**，也不会出现在日志和接口返回里。
+- `/api/cookie` 的 GET 只返回状态（有没有登录态、根令牌什么时候过期、Cookie 用了几天、上次结果），
+  不返回 Cookie 内容；三个 POST 接口拒绝跨站请求（检查 Origin）。
+- 当前 Cookie 如果来自 `cookie_env_path` 外置文件，不会覆盖它。
+
+### 依赖
+
+`playwright`（Python 包）。直接驱动本机已安装的 **Edge**，没有 Edge 时依次尝试 Chrome 和
+Playwright 自带的 Chromium，**不需要** `playwright install`。国内网络装 `pypi.org` 的包很慢，可以用镜像：
+
+```bash
+uv pip install --python .venv/bin/python -i https://pypi.tuna.tsinghua.edu.cn/simple playwright
+```
+
+### 测试
+
+`tests/test_cookiesync.py`（16 项）覆盖：Cookie 域名匹配；根令牌和其他域的 Cookie 不进群聊 Cookie；
+访客 `SUB` 不算登录；诊断输出不含 Cookie 值；读取根令牌过期时间；写库时绑定账号并记录写入时间，
+换账号会被拒绝；无效 Cookie 或网络错误时保留原 Cookie；外置 Cookie 文件不被覆盖；没有登录态或根令牌失效时
+状态为 `need_login`；续签成功会写库；浏览器启动失败记为 `error` 而不是 `need_login`；看门狗的
+续签判断（5 天、12 小时、过期优先、限频）；跨站 POST 返回 403；GET 不返回 Cookie；更新或续签后唤醒实时连接。
+
+Playwright 的扫码和续签本身已经人工实测（见上面的实测结果）。
+
+### 被否掉的方案
+
+一开始做的是「从 Edge 读取 Cookie 同步」（`browser_cookie3`）。问题有两个：工具和 Edge 仍然共用同一个会话；
+而且读取需要在钥匙串里对「Microsoft Edge Safe Storage」点「始终允许」，这样任何程序都能静默解密
+Edge 的全部 Cookie 和保存的密码。所以放弃了这个方案，相关代码已删除。如果之前点过「始终允许」，可以在
+「钥匙串访问」→「Microsoft Edge Safe Storage」→「访问控制」里把 `security` 删掉。
+
+---
+
+## 五、命令行启动（不用菜单栏时）
 
 ```bash
 cd /Users/liuxue/Documents/GitHub/WeiboChatDesk
@@ -251,13 +363,16 @@ WEIBOCHATDESK_DEMO=1 .venv/bin/python -m backend.main   # → http://127.0.0.1:8
 
 ---
 
-## 五、排查
+## 六、排查
 
 | 现象 | 处理 |
 |---|---|
 | 状态显示「已退出（代码 N）」 | 点「查看日志」看 `data/logs/server.log` 末尾的错误 |
 | 图标为 `◑`，错误含 `CERTIFICATE_VERIFY_FAILED` | `data/certs/ca-bundle.pem` 缺失，或微博更换了证书；按第二节第 2 条重新生成（用 `openssl s_client -connect web.im.weibo.com:443 -servername web.im.weibo.com` 看当前签发者，再用 `openssl x509 -noout -ext authorityInfoAccess` 取新的下载地址） |
-| 图标为 `◑`，错误与 Cookie 相关 | Cookie 过期，重跑配置向导更新 |
+| 图标 `⚠`，状态「Cookie 已过期 · 正在自动续签」 | 等一下，或点「立即续签 Cookie」查看原因 |
+| 图标 `⚠`，状态「需要扫码登录」 | 根令牌失效了：先备份 `data/auth/weibo_state.json`，再点「扫码登录…」 |
+| 提示「属于另一个账号」 | 扫码用的不是归档账号。确实要换账号的话，重跑配置向导 |
+| 续签提示找不到可用的浏览器 | 本机没有 Edge 或 Chrome；装一个，或执行 `.venv/bin/python -m playwright install chromium` |
 | 长时间停在「等待端口释放」 | 有别的程序真的占用了 8766：`lsof -nP -iTCP:8766 -sTCP:LISTEN`；或改 `config.json` 的 `port` |
 | 双击 `.app` 没反应 | 确认 `.venv` 存在且装了 `rumps`；终端运行 `.venv/bin/python mac/menubar.py` 查看报错 |
 | 换了目录后图片走在线加载 / 清理时文件数为 0 | 数据库里存的是媒体文件的**绝对路径**，搬目录后要改前缀，见下方「搬迁目录」 |
@@ -286,7 +401,7 @@ PY
 
 ---
 
-## 六、本目录与相关文件
+## 七、本目录与相关文件
 
 | 路径 | 说明 |
 |---|---|
@@ -300,10 +415,12 @@ PY
 | `frontend/app.js` | **已修改**：时间显示与按天分组改为北京时间（见第二节第 4 条） |
 | `tests/pubtime.test.js` | **已修改**：新增北京时间显示的用例 |
 | `tests/frontend_scope.test.js` | **已修改**：函数抽取列表里加了 `bjDate` |
+| `backend/cookiesync.py`、`backend/weibologin.py` 等 | **已修改/新增**：Cookie 扫码登录与自动续签（见第四节） |
+| `data/auth/weibo_state.json` | 主站登录态（含根令牌），权限 `600`，**不要分享** |
 
 ---
 
-## 七、对项目源码的改动清单
+## 八、对项目源码的改动清单
 
 合并上游新版本时，需要关注以下文件：
 
@@ -318,3 +435,12 @@ PY
 | `weibo_im/media.py` | 新增 `POST_DOWNLOAD_IMAGE` 回调（默认 None，不影响原行为） | 三 |
 | `scripts/storage_clean.py`（新） | 命令行清理 | 三 |
 | `tests/test_retention.py`（新） | 保留期测试 | 三 |
+| `backend/cookiesync.py`（新） | 验证写库、账号绑定、写入时间；`renew_now` 续签流程 | 四 |
+| `backend/weibologin.py`（新） | Playwright 扫码登录、无界面续签、挑出群聊 Cookie | 四 |
+| `scripts/renew_cookie.py`（新） | 命令行扫码 / 续签 / 查看状态 | 四 |
+| `backend/live.py` | 新增 `wake` 事件：更新 Cookie 后跳过退避等待，立即重连 | 四 |
+| `backend/main.py` | 续签看门狗（12 小时 / 满 5 天 / 过期时）；`/api/cookie`、`/api/cookie/renew`、`/api/cookie/reload` | 四 |
+| `backend/settings.py` | 新增 `cookie_auto_renew`，默认 false | 四 |
+| `mac/menubar.py` | 过期或需要扫码时显示 `⚠` 并通知；「扫码登录…」「立即续签」「粘贴新 Cookie…」；通知改用 osascript；打开界面优先用 Edge（启动时设置 `BROWSER` 环境变量，服务自动打开的浏览器也是 Edge） | 一、四 |
+| `requirements.txt` | 新增 `playwright` | 四 |
+| `tests/test_cookiesync.py`（新） | Cookie 写库 / 续签测试 | 四 |

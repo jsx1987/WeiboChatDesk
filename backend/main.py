@@ -35,7 +35,8 @@ from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from . import aihelper, linkpreview, profiles, readstate, retention, send, settings, store
+from . import (aihelper, cookiesync, linkpreview, profiles, readstate, retention, send,
+               settings, store, weibologin)
 from .imaging import heic_to_jpeg, is_heif
 from .live import LiveClient
 from .pipeline import CookieExpiredError, Pipeline
@@ -352,6 +353,52 @@ async def _retention_worker():
         return
 
 
+COOKIE_CHECK_S = 12 * 3600          # 看门狗检查间隔
+COOKIE_RENEW_AGE_S = 5 * 86400      # Cookie 用满这么久就续签
+COOKIE_EXPIRED_RETRY_S = 1800       # 实时连接报过期时的续签重试间隔
+
+
+def _renew_reason(now: float, age_s, expired: bool,
+                  last_check: float, last_expired_try: float) -> str | None:
+    """看门狗这一轮该不该续签：过期优先（限频），否则每 12 小时看一次 Cookie 用了多久。"""
+    if expired and now - last_expired_try >= COOKIE_EXPIRED_RETRY_S:
+        return "expired"
+    if now - last_check >= COOKIE_CHECK_S and (age_s is None or age_s >= COOKIE_RENEW_AGE_S):
+        return "age"
+    return None
+
+
+def _cookie_renew(reason: str) -> dict:
+    res = cookiesync.renew_now(CFG, reason)
+    if res.get("status") == "updated" and LIVE:
+        LIVE.wake.set()                 # 立即重连，不等退避
+    return res
+
+
+async def _cookie_renew_worker():
+    """启动 60 秒后开始；每分钟看一眼实时连接状态，每 12 小时看一次 Cookie 年龄。"""
+    last_check = last_expired_try = 0.0
+    try:
+        await asyncio.sleep(60)
+        while True:
+            now = time.time()
+            expired = bool(LIVE) and LIVE.snapshot().get("state") == "cookie_expired"
+            age = await run_in_threadpool(cookiesync.cookie_age_s)
+            reason = _renew_reason(now, age, expired, last_check, last_expired_try)
+            if now - last_check >= COOKIE_CHECK_S:
+                last_check = now
+            if reason == "expired":
+                last_expired_try = now
+            if reason:
+                try:
+                    await run_in_threadpool(_cookie_renew, reason)
+                except Exception as e:
+                    log.warning("Cookie 续签失败: %s", e)
+            await asyncio.sleep(60)
+    except asyncio.CancelledError:
+        return
+
+
 async def _status_heartbeat():
     while True:
         try:
@@ -509,6 +556,9 @@ async def lifespan(app):
     if not DEMO:
         tasks.append(asyncio.create_task(_startup_catchup(), name="startup-catchup"))
         tasks.append(asyncio.create_task(_coverage_ticker(), name="coverage"))
+    if not DEMO and CFG.get("cookie_auto_renew"):
+        tasks.append(asyncio.create_task(_cookie_renew_worker(), name="cookie-renew"))
+        log.info("Cookie 自动续签：每 12 小时检查，用满 5 天或过期时续签")
     if _retention_enabled():
         tasks.append(asyncio.create_task(_retention_worker(), name="retention"))
         log.info("滚动保留：保留最近 %s 天，原图压缩长边 %s（0=不压缩）",
@@ -1120,6 +1170,58 @@ async def api_storage(request):
     u["last_clean"] = dict(RETENTION_LAST) or None
     u["next_clean_in_s"] = int(_secs_until_bj(RETENTION_HOUR_BJ)) if _retention_enabled() else None
     return JSONResponse(u)
+
+
+async def api_cookie(request):
+    """GET：Cookie 状态（不返回 Cookie 内容）。POST {cookie}：手动更新（先验证）。"""
+    if request.method == "POST":
+        if DEMO:
+            return JSONResponse({"status": "demo", "message": "演示模式不能更新 Cookie"}, status_code=403)
+        if not _send_origin_ok(request):
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        res = await run_in_threadpool(cookiesync.apply, str(body.get("cookie") or ""), "手动粘贴")
+        if res.get("status") == "updated" and LIVE:
+            LIVE.wake.set()
+        return JSONResponse(res, status_code=200 if res.get("status") == "updated" else 400)
+    _ck, src = settings.read_cookie()
+    st = LIVE.snapshot() if LIVE else {}
+    age = await run_in_threadpool(cookiesync.cookie_age_s)
+    root = await run_in_threadpool(weibologin.root_expiry)
+    last = dict(cookiesync.LAST) or None
+    return JSONResponse({
+        "source": src, "has_cookie": bool(_ck),
+        "auto_renew": bool(CFG.get("cookie_auto_renew")),
+        "has_login_state": weibologin.state_path(CFG).is_file(),
+        "root_expires": root,               # 根令牌 SRT 过期时间（秒级时间戳）
+        "cookie_age_days": round(age / 86400, 1) if age is not None else None,
+        "live_state": st.get("state"), "expired": st.get("state") == "cookie_expired",
+        "need_login": bool(last and last.get("status") == "need_login"),
+        "last": last,
+    })
+
+
+async def api_cookie_renew(request):
+    """POST：立即用保存的主站登录态续签一次。"""
+    if DEMO:
+        return JSONResponse({"status": "demo", "message": "演示模式不能续签 Cookie"}, status_code=403)
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    return JSONResponse(await run_in_threadpool(_cookie_renew, "manual"))
+
+
+async def api_cookie_reload(request):
+    """POST：Cookie 已由外部（扫码脚本）写库后，让实时连接立即重连。"""
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    if cookiesync.LAST.get("status") == "need_login":
+        cookiesync.LAST.clear()
+    if LIVE and not LIVE.snapshot().get("connected"):
+        LIVE.wake.set()
+    return JSONResponse({"ok": True})
 
 
 # ── 媒体文件与代理 ───────────────────────────────────────────
@@ -1992,6 +2094,9 @@ routes = [
     Route("/api/send/info", api_send_info),
     Route("/api/status", api_status),
     Route("/api/storage", api_storage),
+    Route("/api/cookie", api_cookie, methods=["GET", "POST"]),
+    Route("/api/cookie/renew", api_cookie_renew, methods=["POST"]),
+    Route("/api/cookie/reload", api_cookie_reload, methods=["POST"]),
     Route("/api/proxy", api_proxy),
     Route("/api/video", api_video),
     Route("/api/videoinfo", api_videoinfo),

@@ -59,6 +59,7 @@ class LiveClient(threading.Thread):
         self.pipeline = pipeline
         self.on_events = on_events or (lambda events: None)
         self.stop_flag = threading.Event()
+        self.wake = threading.Event()     # 更新 Cookie 后置位：跳过退避等待，立即重连
         self._msg_id = 0
         self._lock = threading.Lock()
         self._status = {
@@ -118,6 +119,9 @@ class LiveClient(threading.Thread):
             for _ in range(int(backoff)):
                 if self.stop_flag.is_set():
                     return
+                if self.wake.is_set():
+                    self.wake.clear()
+                    break
                 time.sleep(1)
             backoff = min(backoff * 2, 120)
 

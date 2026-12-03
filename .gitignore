@@ -46,3 +46,6 @@ test.db
 *.har
 cookies.txt
 config.local.json
+
+# macOS 访达自动生成
+.DS_Store

@@ -20,6 +20,9 @@ DEFAULTS = {
     "profiles_dir": "",
     # 留空=只看数据库里的 cookie。不预填任何机器专属路径。
     "cookie_env_path": "",
+    # Cookie 自动续签（backend/cookiesync.py + weibologin.py）：先用 scripts/renew_cookie.py --login
+    # 扫码保存主站登录态；开启后每 12 小时检查，Cookie 用满 5 天或实时连接报过期时自动续签。
+    "cookie_auto_renew": False,
     "host": "127.0.0.1",
     "port": 8766,
     "watched_gids": [],
