@@ -35,7 +35,7 @@ from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from . import aihelper, linkpreview, profiles, readstate, send, settings, store
+from . import aihelper, linkpreview, profiles, readstate, retention, send, settings, store
 from .imaging import heic_to_jpeg, is_heif
 from .live import LiveClient
 from .pipeline import CookieExpiredError, Pipeline
@@ -308,6 +308,50 @@ async def _media_worker():
             return
 
 
+RETENTION_LAST: dict = {}
+RETENTION_HOUR_BJ = 10      # 每天定时清理的时刻（北京时间）
+
+
+def _retention_enabled() -> bool:
+    return (not DEMO and (int(CFG.get("retention_days") or 0) > 0
+                          or int(CFG.get("image_max_side") or 0) > 0))
+
+
+def _retention_tick() -> dict:
+    res = retention.run(CFG)
+    for g in res.get("gids") or []:
+        try:
+            store.bump_quote_version(int(g))     # 被删消息的引用反查缓存作废
+        except Exception:
+            pass
+    RETENTION_LAST.clear()
+    RETENTION_LAST.update(res, at=int(time.time() * 1000))
+    return res
+
+
+def _secs_until_bj(hour: int) -> float:
+    """距离下一个北京时间 hour:00 的秒数。"""
+    bj = time.time() + 8 * 3600
+    nxt = (bj // 86400) * 86400 + hour * 3600
+    if nxt <= bj:
+        nxt += 86400
+    return nxt - bj
+
+
+async def _retention_worker():
+    """滚动保留：启动后跑一次（等启动补抓先跑完），之后每天北京时间 RETENTION_HOUR_BJ 点。"""
+    try:
+        await asyncio.sleep(90)
+        while True:
+            try:
+                await run_in_threadpool(_retention_tick)
+            except Exception as e:
+                log.warning("保留期清理失败: %s", e)
+            await asyncio.sleep(_secs_until_bj(RETENTION_HOUR_BJ))
+    except asyncio.CancelledError:
+        return
+
+
 async def _status_heartbeat():
     while True:
         try:
@@ -446,6 +490,11 @@ async def lifespan(app):
     threading.Thread(target=store.ensure_search_index,
                      name="search-index", daemon=True).start()
     PIPELINE = Pipeline(CFG, on_new=_on_new_messages)
+    _max_side = int(CFG.get("image_max_side") or 0)
+    _wmedia = getattr(PIPELINE, "wmedia", None)
+    if _max_side > 0 and _wmedia is not None and hasattr(_wmedia, "POST_DOWNLOAD_IMAGE"):
+        _q = int(CFG.get("image_quality") or 85)
+        _wmedia.POST_DOWNLOAD_IMAGE = lambda p: retention.shrink_jpeg(p, _max_side, _q)
     if CFG.get("live_enabled", True) and not DEMO:
         LIVE = LiveClient(CFG, PIPELINE, on_events=_on_live_events)
         LIVE.start()
@@ -460,6 +509,10 @@ async def lifespan(app):
     if not DEMO:
         tasks.append(asyncio.create_task(_startup_catchup(), name="startup-catchup"))
         tasks.append(asyncio.create_task(_coverage_ticker(), name="coverage"))
+    if _retention_enabled():
+        tasks.append(asyncio.create_task(_retention_worker(), name="retention"))
+        log.info("滚动保留：保留最近 %s 天，原图压缩长边 %s（0=不压缩）",
+                 CFG.get("retention_days") or "全部", CFG.get("image_max_side") or 0)
     log.info("WeiboChatDesk ready → %s",
              settings.access_url(CFG.get("host"), CFG.get("port") or 8766))
     log.info("catchup 策略：%s（on_anomaly=只有启动/断线才碰历史接口，不清未读）", _catchup_mode())
@@ -1058,6 +1111,15 @@ async def api_status(request):
         "uptime_s": int((time.time() * 1000 - _STARTED_AT) / 1000),
         "watched_gids": CFG["watched_gids"],
     })
+
+
+async def api_storage(request):
+    """磁盘占用 + 保留设置 + 上次清理结果（只读）。"""
+    u = await run_in_threadpool(retention.usage, CFG)
+    u["cutoff"] = retention.cutoff_ms(CFG)
+    u["last_clean"] = dict(RETENTION_LAST) or None
+    u["next_clean_in_s"] = int(_secs_until_bj(RETENTION_HOUR_BJ)) if _retention_enabled() else None
+    return JSONResponse(u)
 
 
 # ── 媒体文件与代理 ───────────────────────────────────────────
@@ -1929,6 +1991,7 @@ routes = [
     Route("/api/send/upload", api_send_upload, methods=["POST"]),
     Route("/api/send/info", api_send_info),
     Route("/api/status", api_status),
+    Route("/api/storage", api_storage),
     Route("/api/proxy", api_proxy),
     Route("/api/video", api_video),
     Route("/api/videoinfo", api_videoinfo),

@@ -1,8 +1,10 @@
 # 在 macOS 上运行 WeiboChatDesk https://github.com/jerrywang95/weiboChatDesk
 
 原项目只提供 Windows 的 `.bat` 启动脚本。本目录记录让它在 Mac 上跑起来所做的修复，
-以及一个菜单栏启动器。问题 1–3 没有修改项目源码；问题 4（时间显示改为北京时间）
-修改了 `frontend/app.js` 和两个测试文件。
+以及一个菜单栏启动器和滚动保留（只留最近 N 天）功能。问题 1–3 没有修改项目源码；
+问题 4（时间显示改为北京时间）和第三节（滚动保留）修改了项目源码，改动清单见第七节。
+
+代码与运行目录：`/Users/liuxue/Documents/GitHub/WeiboChatDesk`（分支 `mac-support`）。
 
 ---
 
@@ -44,7 +46,7 @@
 - **修复**：用 `uv` 建独立虚拟环境（自动下载 Python 3.12，不影响系统 Python）：
 
   ```bash
-  cd WeiboChatDesk-main
+  cd /Users/liuxue/Documents/GitHub/WeiboChatDesk
   uv venv --python 3.12 .venv
   uv pip install --python .venv/bin/python -r requirements.txt
   uv pip install --python .venv/bin/python rumps     # 仅菜单栏启动器需要
@@ -149,10 +151,84 @@
 
 ---
 
-## 三、命令行启动（不用菜单栏时）
+## 三、滚动保留：只留最近 N 天
+
+日常只看最近几天的消息，不需要完整归档。原项目不清理任何数据（实测 10 天 664MB），
+而且第一次启动时补抓边界为 0（空库），之后每次重启都会继续往更早补 20 页，
+**重启越多存得越久**。
+
+### 配置（`config.json`，不提交）
+
+```json
+"retention_days": 5,      // 0=全部保留（原行为）；5=保留北京时间今天在内的最近 5 天
+"image_max_side": 2560,   // 0=不压缩；>0 时把长边超过它的 JPEG 原图缩小
+"image_quality": 85
+```
+
+三项默认值都是关闭的，不加这几行就和原项目行为一致。修改后需要重启服务才生效。
+
+### 做了什么
+
+| 时机 | 动作 |
+|---|---|
+| 补抓（启动 / 断线重连 / 手动同步） | 早于保留期起点的消息**不入库**；翻到起点就算补完，不再往更早翻 |
+| 新图片下载完成后 | JPEG 长边超过 `image_max_side`（或大于 512KB）就缩小并覆盖原文件；至少省 10% 才替换，避免已压缩过的图每天被反复有损重编码；PNG、GIF 和小图不处理 |
+| 启动 90 秒后一次，之后**每天北京时间 10:00** | 删除早于起点的消息、对应的原图和文件、过期缓存；按剩余消息重算成员统计；VACUUM 回收数据库空间；压缩剩余的大 JPEG；日志超过 10MB 截断到最后 2MB |
+
+安全约束：
+- 只删除 `media_root` 和 `cache` 目录下的文件。
+- 同一个文件如果还被保留期内的消息引用，就不删除。
+- 先删数据库记录、再删文件：中途失败最多留下孤立文件，不会出现破图。
+- 演示模式下不运行。
+
+### 手动执行
 
 ```bash
-cd WeiboChatDesk-main
+.venv/bin/python scripts/storage_clean.py --dry-run   # 只统计会删除什么
+.venv/bin/python scripts/storage_clean.py             # 真正执行
+.venv/bin/python scripts/storage_clean.py --days 3    # 临时按 3 天执行
+```
+
+当前占用可以通过 `http://127.0.0.1:8766/api/storage` 查看（各部分大小、保留起点、上次清理结果、
+距下次清理的秒数）。
+
+### 首次执行结果（2026-12-03）
+
+| | 清理前 | 清理后 |
+|---|---|---|
+| 消息 | 5823 条（11-24 ～ 12-03） | 2299 条（11-29 ～ 12-03） |
+| 原图和文件 | 564MB | 100MB（删除 282 个 339MB，压缩 59 张省 123MB） |
+| 数据库 | 25MB | 7.4MB |
+| `data/` 合计 | **664MB** | **189MB** |
+
+剩下 79MB 是图片缓存，都是 12-02 之后生成的，过了保留期会在每天 10:00 自动清掉。
+按每天约 60MB 媒体计算，压缩后稳定占用大约在 150–250MB。
+
+### 副作用
+
+- 删除的消息和原图**无法恢复**，微博那边的原图也可能已经过期。
+- 引用了已删除消息的回复，引用块里会显示找不到原消息。
+- 搜索和按日期跳转只能用在保留期内。
+
+### 测试
+
+`tests/test_retention.py`（11 项）覆盖：北京时间起点计算、预演不删除、删除范围、共享文件不删、
+`media_root` 以外的文件不删、缓存按时间清理、成员统计重算、全文索引同步、演示模式不运行、
+补抓在起点停止且不再往前翻、关闭保留时补抓行为不变、JPEG 压缩、已压缩过的图不反复重新编码、PNG 和小图不处理。
+
+```bash
+.venv/bin/python -m unittest tests.test_retention -v
+```
+
+全量测试 221 项，219 项通过。失败的 2 项（`test_file_messages` 的文件名显示）在未修改的代码上
+同样失败，原因是测试里写死了 Windows 路径（`C:\m\files\...`），属于项目原有问题。
+
+---
+
+## 四、命令行启动（不用菜单栏时）
+
+```bash
+cd /Users/liuxue/Documents/GitHub/WeiboChatDesk
 
 # 正式版（需要先运行过配置向导，生成 config.json）
 SSL_CERT_FILE="$PWD/data/certs/ca-bundle.pem" \
@@ -175,7 +251,7 @@ WEIBOCHATDESK_DEMO=1 .venv/bin/python -m backend.main   # → http://127.0.0.1:8
 
 ---
 
-## 四、排查
+## 五、排查
 
 | 现象 | 处理 |
 |---|---|
@@ -184,14 +260,33 @@ WEIBOCHATDESK_DEMO=1 .venv/bin/python -m backend.main   # → http://127.0.0.1:8
 | 图标为 `◑`，错误与 Cookie 相关 | Cookie 过期，重跑配置向导更新 |
 | 长时间停在「等待端口释放」 | 有别的程序真的占用了 8766：`lsof -nP -iTCP:8766 -sTCP:LISTEN`；或改 `config.json` 的 `port` |
 | 双击 `.app` 没反应 | 确认 `.venv` 存在且装了 `rumps`；终端运行 `.venv/bin/python mac/menubar.py` 查看报错 |
+| 换了目录后图片走在线加载 / 清理时文件数为 0 | 数据库里存的是媒体文件的**绝对路径**，搬目录后要改前缀，见下方「搬迁目录」 |
 
-**补抓与官方未读**：每次启动，如果上次补抓没完成，会从断点继续往更早补，每次最多 20 页
-（约 1000 条），日志显示 `status=partial`。补抓走的是历史接口，**可能把该群在微博官方
-客户端里标成已读**。不希望这样可以把 `config.json` 的 `catchup_mode` 改成 `off`。
+**补抓与官方未读**：如果上次补抓没完成，每次启动会从断点继续往更早补，每次最多 20 页
+（约 1000 条），日志显示 `status=partial`。开启 `retention_days` 后，翻到保留期起点就停止。
+补抓走的是历史接口，**可能把该群在微博官方客户端里标成已读**。不希望这样可以把
+`config.json` 的 `catchup_mode` 改成 `off`。
+
+**搬迁目录**：`data/` 和 `config.json` 可以直接复制，`.venv` 需要用 uv 重建（里面有绝对路径）。
+数据库里 `messages.media_local_path` 和 `media_files.local_path` 存的是绝对路径，复制后要改前缀
+（先停服务）：
+
+```bash
+.venv/bin/python - <<'PY'
+import sqlite3
+OLD = "/旧目录/data/media/"
+NEW = "/新目录/data/media/"
+c = sqlite3.connect("data/weibo_im.db")
+for t, col in (("messages", "media_local_path"), ("media_files", "local_path")):
+    print(t, c.execute(f"UPDATE {t} SET {col}=?||substr({col},?) WHERE substr({col},1,?)=?",
+                       (NEW, len(OLD) + 1, len(OLD), OLD)).rowcount)
+c.commit()
+PY
+```
 
 ---
 
-## 五、本目录与相关文件
+## 六、本目录与相关文件
 
 | 路径 | 说明 |
 |---|---|
@@ -205,3 +300,21 @@ WEIBOCHATDESK_DEMO=1 .venv/bin/python -m backend.main   # → http://127.0.0.1:8
 | `frontend/app.js` | **已修改**：时间显示与按天分组改为北京时间（见第二节第 4 条） |
 | `tests/pubtime.test.js` | **已修改**：新增北京时间显示的用例 |
 | `tests/frontend_scope.test.js` | **已修改**：函数抽取列表里加了 `bjDate` |
+
+---
+
+## 七、对项目源码的改动清单
+
+合并上游新版本时，需要关注以下文件：
+
+| 文件 | 改动 | 对应章节 |
+|---|---|---|
+| `frontend/app.js` | 新增 `bjDate`；时间显示和按天分组改为北京时间 | 二.4 |
+| `tests/pubtime.test.js` / `tests/frontend_scope.test.js` | 北京时间用例；抽取列表加 `bjDate` | 二.4 |
+| `backend/retention.py`（新） | 保留期起点、清理、压缩、占用统计 | 三 |
+| `backend/settings.py` | 新增 `retention_days` / `image_max_side` / `image_quality`，默认关闭 | 三 |
+| `backend/pipeline.py` | 补抓过滤过期消息、翻到起点停止（只在 `retention_days > 0` 时生效） | 三 |
+| `backend/main.py` | 每天 10:00 的清理任务（`RETENTION_HOUR_BJ`）；注入下载后压缩；`/api/storage` | 三 |
+| `weibo_im/media.py` | 新增 `POST_DOWNLOAD_IMAGE` 回调（默认 None，不影响原行为） | 三 |
+| `scripts/storage_clean.py`（新） | 命令行清理 | 三 |
+| `tests/test_retention.py`（新） | 保留期测试 | 三 |

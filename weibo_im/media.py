@@ -119,6 +119,10 @@ def _patch_ext_from_response(local_path: str, content_type: str,
 
 _COOKIE: str = ""
 
+# 图片下载完成后的回调（参数：本地路径），由使用方注入；None=不处理。
+# 数据层不依赖后端，压缩等策略放在调用方。
+POST_DOWNLOAD_IMAGE = None
+
 # 值得带上 Cookie 的主机（微博接口/聊天媒体本身）；重定向换域后自动摘掉
 _CRED_HOSTS = ("api.weibo.com", "upload.api.weibo.com", "weibo.com", "weibo.cn")
 _MAX_REDIRECTS = 3
@@ -243,6 +247,12 @@ def download_file(fid: str, url: str, media_type: int,
         corrected_path = _patch_ext_from_response(local_path, ct, cd, fid)
         if corrected_path != local_path:
             local_path = corrected_path
+        if sub == "images" and POST_DOWNLOAD_IMAGE is not None:
+            try:
+                POST_DOWNLOAD_IMAGE(local_path)      # 例：后端注入的原图压缩
+                file_size = os.path.getsize(local_path)
+            except Exception as e:
+                log.warning("图片后处理失败 %s: %s", local_path, e)
 
         md5 = _calc_md5(local_path)
         log.info("下载完成: %s (%d bytes)", local_path, file_size)

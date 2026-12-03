@@ -28,6 +28,7 @@ import json
 import logging
 import sys
 
+from . import retention
 from . import settings
 from . import store
 
@@ -840,6 +841,8 @@ class Pipeline:
         # 只要解析失败，对应位置就停在失败页之前；下一轮重新抓到这一页、解析通过后继续。
         phase1_failed = False
         deep_failed = False
+        # 滚动保留：比保留期起点更早的消息不入库；翻到起点就算补完（不再越过它往回翻）
+        keep_from = retention.cutoff_ms(self.cfg)
         for _page in range(max_pages):
             pages += 1
             try:
@@ -863,7 +866,16 @@ class Pipeline:
             # 先整页入库再判断衔接：临界页常同时含「已知旧消息 + 新增消息」，
             # 旧消息靠 INSERT OR IGNORE 去重，若在入库前 break 会把页内的新消息一起丢掉
             # （库里最新 mid 晚于页内最旧 mid 时必然触发——小缺口补抓永远失效）。
-            rep = self._handle_raw_report(msgs, default_gid=gid)
+            expired = 0
+            if keep_from:
+                kept = [m for m in msgs if not (0 < retention.raw_time_ms(m) < keep_from)]
+                expired = len(msgs) - len(kept)
+            else:
+                kept = msgs
+            if kept:
+                rep = self._handle_raw_report(kept, default_gid=gid)
+            else:
+                rep = {"new": [], "failed": 0, "parse_failed": 0, "errors": []}
             new_count += len(rep["new"])
             failed += rep["failed"]
             parse_failed += rep.get("parse_failed", 0)
@@ -874,6 +886,9 @@ class Pipeline:
                 # 断点保持在上一次「全部写入成功」的页，下一轮会重抓这一页。
                 log.warning("catch-up gid=%s 第 %d 页有 %d 条写库失败，停在断点等待重试",
                             gid, pages, rep["failed"])
+                break
+            if expired:
+                joined = True       # 已翻到保留期起点：更早的不要了，视同衔接完成
                 break
             if boundary is not None and oldest_id.isdigit() and int(oldest_id) <= boundary:
                 joined = True       # 页内最旧已翻到断线前进度，更早的不用再翻

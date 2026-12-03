@@ -31,6 +31,12 @@ DEFAULTS = {
     "live_enabled": True,             # 演示模式可关掉实时连接（没有 cookie 时避免反复重连）
     "read_state_db": "",              # 已读状态库（默认 data/read_state.db；演示模式单独一份）
     "download_media": True,
+    # 滚动保留（backend/retention.py）：0=全部保留；N=只留北京时间最近 N 天，
+    # 启动时和每天北京时间 10:00 清理更早的消息/媒体/缓存，补抓也不再越过这个起点。
+    "retention_days": 0,
+    # 原图压缩：0=不压缩；>0 时下载后把长边超过它的 JPEG 缩小（质量 image_quality）
+    "image_max_side": 0,
+    "image_quality": 85,
     "open_browser": True,
     # 发送消息（群聊）：按网页版接口真实发送。默认关闭——新用户必须显式
     # 把 send_enabled 改成 true，才会出现输入栏并使用自己的账号真实发送。
