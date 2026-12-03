@@ -1187,7 +1187,7 @@ function makeMergeCtx() {
   });
   base.col = (g) => cols[Number(g)];
   const ctx = vm.createContext(base);
-  ["pad", "dayKey", "dayStartMs", "sameGroup", "isSysKind", "lastRunEl", "mgBuildOrd",
+  ["pad", "bjDate", "dayKey", "dayStartMs", "sameGroup", "isSysKind", "lastRunEl", "mgBuildOrd",
    "mgOrdOf", "mgIdOf", "mgMidOf", "mgSortKey", "mgCmp", "mgSummaryNodes", "mgSummarySeq",
    "mgSeqPrune", "mgRelocateAll", "mgLedgerStale", "mgAppendNewNodes", "appendMergeCols"]
     .forEach((n) => vm.runInContext(extract(n), ctx));

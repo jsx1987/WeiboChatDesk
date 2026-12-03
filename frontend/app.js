@@ -82,35 +82,38 @@
       .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
   function pad(n) { return n < 10 ? "0" + n : "" + n; }
-  function fmtTime(ts) { const d = new Date(ts); return pad(d.getHours()) + ":" + pad(d.getMinutes()); }
-  function fmtTimeSec(ts) { const d = new Date(ts); return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()); }
+  // 所有显示时间固定按北京时间（UTC+8，无夏令时），与后端 store.py 的 TZ 一致，
+  // 不随浏览器所在时区变化。返回平移 8 小时后的 Date：只能用 getUTC* 读取字段。
+  function bjDate(ts) { return new Date(ts + 28800000); }
+  function fmtTime(ts) { const d = bjDate(ts); return pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()); }
+  function fmtTimeSec(ts) { const d = bjDate(ts); return pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()) + ":" + pad(d.getUTCSeconds()); }
   const WEEK = ["日", "一", "二", "三", "四", "五", "六"];
-  function dayKey(ts) { const d = new Date(ts); return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); }
+  function dayKey(ts) { const d = bjDate(ts); return d.getUTCFullYear() + "-" + pad(d.getUTCMonth() + 1) + "-" + pad(d.getUTCDate()); }
   function fmtDay(ts) {
-    const d = new Date(ts), now = new Date();
+    const d = bjDate(ts), now = new Date();
     const k = dayKey(ts), kn = dayKey(now.getTime());
     const yd = new Date(now.getTime() - 86400000);
-    let label = `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 星期${WEEK[d.getDay()]}`;
+    let label = `${d.getUTCFullYear()}年${d.getUTCMonth() + 1}月${d.getUTCDate()}日 星期${WEEK[d.getUTCDay()]}`;
     if (k === kn) label = "今天 · " + label;
     else if (k === dayKey(yd.getTime())) label = "昨天 · " + label;
     return label;
   }
   function fmtShort(ts) {
     if (!ts) return "";
-    const d = new Date(ts), now = new Date();
-    if (dayKey(ts) === dayKey(now.getTime())) return fmtTime(ts);
-    if (dayKey(ts) === dayKey(now.getTime() - 86400000)) return "昨天";
-    if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1}月${d.getDate()}日`;
-    return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
+    const d = bjDate(ts), now = bjDate(Date.now());
+    if (dayKey(ts) === dayKey(Date.now())) return fmtTime(ts);
+    if (dayKey(ts) === dayKey(Date.now() - 86400000)) return "昨天";
+    if (d.getUTCFullYear() === now.getUTCFullYear()) return `${d.getUTCMonth() + 1}月${d.getUTCDate()}日`;
+    return `${d.getUTCFullYear()}/${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
   }
   function fullTime(ts) {
-    const d = new Date(ts);
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${fmtTime(ts)}`;
+    const d = bjDate(ts);
+    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${fmtTime(ts)}`;
   }
   // 撤回存档等需要精确到秒的场合（微博 created_at 本身是毫秒级）
   function fullTimeSec(ts) {
-    const d = new Date(ts);
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${fmtTimeSec(ts)}`;
+    const d = bjDate(ts);
+    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${fmtTimeSec(ts)}`;
   }
   // 分享的微博/公众号博文发布时间。三种来源格式并存：
   //   库内 url_objects.status.created_at = "Fri Jun 26 13:06:05 +0800 2026"（微博开放接口原样）
@@ -128,7 +131,8 @@
     } else {
       let m = /^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(s);
       if (m) {
-        d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
+        // m.weibo.cn 给的是北京时间字面值，按 UTC+8 解析
+        d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)) - 28800000);
       } else {
         m = /^\w{3} (\w{3}) (\d{1,2}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2}) (\d{4})$/.exec(s);
         const mon = m ? MON3.indexOf(m[1]) : -1;
@@ -139,8 +143,9 @@
       }
     }
     if (!d || isNaN(d.getTime()) || d.getFullYear() < 2000) return "";
-    const y = d.getFullYear() !== new Date().getFullYear() ? d.getFullYear() + "年" : "";
-    return `${y}${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    d = bjDate(d.getTime());
+    const y = d.getUTCFullYear() !== bjDate(Date.now()).getUTCFullYear() ? d.getUTCFullYear() + "年" : "";
+    return `${y}${d.getUTCMonth() + 1}月${d.getUTCDate()}日 ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
   }
   function colorFor(id) {
     const hues = [210, 268, 340, 20, 130, 180, 40, 300, 235, 95];
@@ -1615,9 +1620,7 @@
   // 会随图片加载/字号/缩放漂移，2026-11-05 因此误判过。
 
   function dayStartMs(ts) {
-    const d = new Date(ts);
-    d.setHours(0, 0, 0, 0);
-    return d.getTime();
+    return ts - ((ts + 28800000) % 86400000);   // 北京时间当天 00:00
   }
 
   function mgGapFloor(prev, m) {
@@ -7468,7 +7471,7 @@
       return (g && (g.name || g.title)) || "";
     };
     head.appendChild(el("div", "sc-title", esc(multiGid ? "微博群聊" : (gname(items[0].gid) || "群聊"))));
-    const dayTxt = (ts) => { const d = new Date(ts); return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`; };
+    const dayTxt = (ts) => { const d = bjDate(ts); return `${d.getUTCFullYear()}年${d.getUTCMonth() + 1}月${d.getUTCDate()}日`; };
     const t0 = items[0].ts, t1 = items[items.length - 1].ts;
     const range = (dayKey(t0) === dayKey(t1))
       ? `${dayTxt(t0)} ${fmtTime(t0)} – ${fmtTime(t1)}`
@@ -7603,9 +7606,9 @@
 
   // ── 预览 / 下载 / 复制 ─────────────────────────────────────
   function shareFname() {
-    const d = new Date();
+    const d = bjDate(Date.now());
     const p = (n) => (n < 10 ? "0" + n : "" + n);
-    return `微博聊天_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}.png`;
+    return `微博聊天_${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}_${p(d.getUTCHours())}${p(d.getUTCMinutes())}.png`;
   }
   function openShareModal(res, items) {
     if (SHARE.url) URL.revokeObjectURL(SHARE.url);

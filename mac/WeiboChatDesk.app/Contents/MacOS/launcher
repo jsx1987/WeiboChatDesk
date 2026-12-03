@@ -1,0 +1,4 @@
+#!/bin/bash
+# .app 位于 <项目>/mac/WeiboChatDesk.app，往上三级是 mac/，再上一级是项目根
+ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
+exec "$ROOT/.venv/bin/python" "$ROOT/mac/menubar.py"

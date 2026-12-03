@@ -58,10 +58,16 @@ function extract(name) {
 function makeCtx() {
   const base = { pad: (n) => (n < 10 ? "0" + n : "" + n), console: console };
   const ctx = vm.createContext(base);
-  vm.runInContext(extract("pubTimeText"), ctx);
+  for (const fn of ["bjDate", "pubTimeText", "fmtTime", "fmtTimeSec", "dayKey", "fullTime", "dayStartMs"]) {
+    vm.runInContext(extract(fn), ctx);
+  }
+  vm.runInContext('const WEEK = ["日", "一", "二", "三", "四", "五", "六"];', ctx);
+  vm.runInContext(extract("fmtDay"), ctx);
+  CTX = ctx;
   return (s) => vm.runInContext("pubTimeText(" + JSON.stringify(s) + ")", ctx);
 }
 
+let CTX;
 const pub = makeCtx();
 let n = 0;
 function t(input, want, label) {
@@ -92,3 +98,21 @@ t("bogus", "", "无法解析");
 t("Fri Jun 26 13:06:05 +0800", "", "缺年份的残串");
 
 console.log(`pubTimeText: ${n} 项全部通过`);
+
+// —— 消息时间 / 按天分组：一律按北京时间，与浏览器时区无关（用 TZ=America/New_York 跑也必须过）
+const call = (expr) => vm.runInContext(expr, CTX);
+// 2026-12-03 01:05:09 北京时间 = 2026-12-02 17:05:09 UTC = 纽约 12-02 12:05
+const ts = Date.UTC(2026, 11, 2, 17, 5, 9);
+let k = 0;
+assert.strictEqual(call(`fmtTime(${ts})`), "01:05", "消息右侧时间为北京时间"); k++;
+assert.strictEqual(call(`fmtTimeSec(${ts})`), "01:05:09", "精确到秒"); k++;
+assert.strictEqual(call(`dayKey(${ts})`), "2026-12-03", "凌晨消息归到北京当天，不串到前一天"); k++;
+assert.strictEqual(call(`fullTime(${ts})`), "2026-12-03 01:05", "完整时间"); k++;
+assert.ok(call(`fmtDay(${ts})`).endsWith("2026年12月3日 星期四"), "日期分隔线的日期与星期"); k++;
+assert.strictEqual(call(`dayStartMs(${ts})`), Date.UTC(2026, 11, 2, 16, 0, 0), "北京当天 00:00"); k++;
+// 跨天边界：北京 23:59 与次日 00:00 必须分属两天
+assert.notStrictEqual(call(`dayKey(${Date.UTC(2026, 11, 2, 15, 59)})`),
+                      call(`dayKey(${Date.UTC(2026, 11, 2, 16, 0)})`), "北京午夜切日"); k++;
+// m.weibo.cn 的字面时间是北京时间，不能按本机时区解析
+assert.strictEqual(pub("2026-12-03 01:05:00"), "12月3日 01:05", "m.weibo.cn 凌晨时间"); k++;
+console.log(`北京时间显示: ${k} 项全部通过（当前 TZ=${process.env.TZ || "系统默认"}）`);
