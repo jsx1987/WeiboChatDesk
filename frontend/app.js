@@ -1205,7 +1205,9 @@
   }
 
   function daySepEl(ts) {
-    return el("div", "day-sep", `<span>${esc(fmtDay(ts))}</span>`);
+    const n = el("div", "day-sep", `<span>${esc(fmtDay(ts))}</span>`);
+    n.dataset.ts = String(ts || 0);   // 顶部浮动日期按它取当天日期
+    return n;
   }
 
   function sameGroup(a, b) {
@@ -3174,6 +3176,39 @@
       pillRefreshSoon();   // 向下翻动：按阅读进度逐步减少“新消息”计数
     }
   });
+  // 顶部浮动日期：显示「已经滚出视口顶部的最后一条日期分隔」那天。
+  // 那条分隔本身还在屏幕上时不显示，免得同一个日期出现两次；
+  // 合并双栏没有 .day-sep（每栏自带吸顶日期），自然不显示。
+  // 页面是旧缓存（没有 #day-float）时自己补上，不能让初始化在这里中断
+  const dayFloat = $("day-float") || sc.insertBefore(
+    Object.assign(el("div", "day-float off", "<span></span>"), { id: "day-float" }), sc.firstChild);
+  const dayFloatText = dayFloat.querySelector("span");
+  let dayFloatRaf = 0;
+  function pickDaySep(seps, viewTop) {
+    let cur = null;
+    for (const s of seps) {
+      const r = s.getBoundingClientRect();
+      if (r.bottom > viewTop) break;      // 这条及之后的分隔还在视口里/下方
+      cur = s;
+    }
+    return cur;
+  }
+  function updateDayFloat() {
+    dayFloatRaf = 0;
+    const seps = listEl.querySelectorAll(":scope > .day-sep[data-ts]");
+    const cur = pickDaySep(seps, sc.getBoundingClientRect().top);
+    if (!cur) { dayFloat.classList.add("off"); return; }
+    const label = fmtDay(Number(cur.dataset.ts));   // 每次重算：跨过午夜后「今天/昨天」也正确
+    if (dayFloatText.textContent !== label) dayFloatText.textContent = label;
+    dayFloat.classList.remove("off");
+  }
+  function scheduleDayFloat() {
+    if (!dayFloatRaf) dayFloatRaf = requestAnimationFrame(updateDayFloat);
+  }
+  sc.addEventListener("scroll", scheduleDayFloat, { passive: true });
+  // 切群/加载更早/重渲染不一定触发 scroll，列表子节点变化时也刷新一次
+  new MutationObserver(scheduleDayFloat).observe(listEl, { childList: true });
+
   // 底部吸附：用户主动上滚/按键才脱离（内容变高不误判）
   sc.addEventListener("wheel", (e) => {
     if (e.deltaY < 0) S.userAwayBottom = true;
@@ -3794,28 +3829,48 @@
         seenFresh.add(k); return true;
       });
       if (!fresh.length) return 0;
-      const atBottom = nearBottom();
-      const box = sc.getBoundingClientRect();
-      let anchor = null;
-      for (const n of listEl.querySelectorAll(".msg[data-mid], .msg-system[data-mid]")) {
-        const r = n.getBoundingClientRect();
-        if (r.bottom > box.top + 1) { anchor = { mid: n.dataset.mid, top: r.top }; break; }
-      }
-      fresh.forEach((m) => S.mids.add(String(m.mid)));
-      S.items = S.items.concat(fresh)
-        .sort((a, b) => ((a.ts || 0) - (b.ts || 0)) || ((a.id || 0) - (b.id || 0)));
-      if (S.merge) renderMergeCols(S.items); else renderAll(S.items);
-      if (atBottom) {
-        scrollToBottom(false, true);
-      } else if (anchor) {
-        const sel = `.msg[data-mid="${CSS.escape(anchor.mid)}"], ` +
-                    `.msg-system[data-mid="${CSS.escape(anchor.mid)}"]`;
-        const node = listEl.querySelector(sel);
-        if (node) sc.scrollTop += node.getBoundingClientRect().top - anchor.top;
-      }
+      mergeIntoWindow(fresh);
       return fresh.length;
     } catch (e) { return 0; }
     finally { windowResyncing = false; }
+  }
+
+  // 按 (ts,id) 排序比较
+  function cmpMsg(a, b) {
+    return ((a.ts || 0) - (b.ts || 0)) || ((a.id || 0) - (b.id || 0));
+  }
+
+  // 新到的一批能否直接追加到末尾：整批升序且不早于当前最后一条。
+  // 启动补抓是「从新往旧」一页页推送的，直接追加会让列表乱序（今天 05:00 接在昨天 18:30 后）。
+  function canAppend(lastItem, items) {
+    let prev = lastItem;
+    for (const m of items) {
+      if (prev && cmpMsg(m, prev) < 0) return false;
+      prev = m;
+    }
+    return true;
+  }
+
+  // 把消息按时间归并进当前窗口并重绘，保持视口位置（在底部则继续贴底）
+  function mergeIntoWindow(fresh) {
+    const atBottom = nearBottom();
+    const box = sc.getBoundingClientRect();
+    let anchor = null;
+    for (const n of listEl.querySelectorAll(".msg[data-mid], .msg-system[data-mid]")) {
+      const r = n.getBoundingClientRect();
+      if (r.bottom > box.top + 1) { anchor = { mid: n.dataset.mid, top: r.top }; break; }
+    }
+    fresh.forEach((m) => S.mids.add(String(m.mid)));
+    S.items = S.items.concat(fresh).sort(cmpMsg);
+    if (S.merge) renderMergeCols(S.items); else renderAll(S.items);
+    if (atBottom) {
+      scrollToBottom(false, true);
+    } else if (anchor) {
+      const sel = `.msg[data-mid="${CSS.escape(anchor.mid)}"], ` +
+                  `.msg-system[data-mid="${CSS.escape(anchor.mid)}"]`;
+      const node = listEl.querySelector(sel);
+      if (node) sc.scrollTop += node.getBoundingClientRect().top - anchor.top;
+    }
   }
 
   // 补抓（启动/重连/手动同步）只写库，不经过实时推送 → 主动把当前视图补上。
@@ -3907,11 +3962,19 @@
       if (!items.length) return;
       const g = groupById(gid);
       if (g && items.length) {
-        g.preview = previewText(items[items.length - 1]);
-        g.last_ts = items[items.length - 1].ts;
+        const newest = items.reduce((a, b) => (cmpMsg(b, a) >= 0 ? b : a));
+        if (!g.last_ts || (newest.ts || 0) >= g.last_ts) {   // 补抓的旧页不覆盖更新的预览
+          g.preview = previewText(newest);
+          g.last_ts = newest.ts;
+        }
       }
       const inView = S.merge ? S.mergeGids.includes(gid) : (gid === Number(S.current));
-      if (inView && S.mode === "live") {
+      if (inView && S.mode === "live" && !canAppend(S.items[S.items.length - 1], items)) {
+        // 补抓推来的更早消息：按时间插回窗口，而不是接在末尾
+        pinUntil = 0;
+        mergeIntoWindow(items);
+        if (document.hidden && S.notif) notifyNew(items, gid);
+      } else if (inView && S.mode === "live") {
         items.forEach((m) => S.mids.add(String(m.mid)));
         S.items.push(...items);
         pinUntil = 0;   // 新消息一到就结束“初始贴底窗口”：此后视图只跟随用户，不自动上顶
@@ -3928,6 +3991,7 @@
           if (fresh.length) {
             fresh.forEach((m) => cache.mids.add(String(m.mid)));
             cache.items.push(...fresh);
+            if (!canAppend(null, cache.items)) cache.items.sort(cmpMsg);
             cache.pending = (cache.pending || 0) + fresh.length;
           }
         }
@@ -3939,6 +4003,7 @@
             if (mf.length) {
               mf.forEach((m) => mc.mids.add(String(m.mid)));
               mc.items.push(...mf);
+              if (!canAppend(null, mc.items)) mc.items.sort(cmpMsg);
               mc.pending = (mc.pending || 0) + mf.length;
             }
           }

@@ -154,6 +154,28 @@
 - **注意**：这次改的是项目源码。以后如果用上游的新版本覆盖 `frontend/app.js`，这处修复会丢失，
   需要重新应用（上游没修的话）。
 
+### 5. 停机补抓后页面中间缺一段（数据其实在库里）
+
+- **现象**（2026-12-08）：Mac 夜里睡眠，服务停了约 15 小时。早上重启后补抓了 370 条，
+  但页面上昨天 18:30 之后直接跳到今天 05:00，中间那段没显示，刷新页面后才出来。
+- **原因**：页面先加载（只拿到截至 18:30 的消息），2 秒后补抓开始，按「从新往旧」
+  一页 50 条通过实时通道推给页面。前端收到推送后**一律接在列表末尾**，所以较旧的页
+  排到了较新的页后面。补抓结束后虽然会再核对一次窗口（`resyncWindow`），但这些消息
+  已经在列表里了，被当成「不缺」，不会再排序。
+- **修复**（`frontend/app.js`）：
+  - 新增 `cmpMsg`（按时间、id 比较）和 `canAppend`（这批能否直接接在末尾：整批升序且
+    不早于当前最后一条）。
+  - 实时推送如果不能直接追加，就调用 `mergeIntoWindow` 按时间插回列表并重绘，保持视口位置
+    （这段归并、重绘代码原来写在 `resyncWindow` 里，现在两处共用）。
+  - 群列表预览只在推来的消息比现有预览更新时才更新，补抓的旧页不再覆盖它。
+  - 非当前群的缓存在乱序时也会重新排序。
+- **测试**：新增 `tests/push_order.test.js`（9 项，按这次的实际时间线构造）；
+  `tests/frontend_scope.test.js` 里 `resyncWindow` 用例的抽取列表加了 `cmpMsg`、`mergeIntoWindow`，44/44 通过。
+
+  ```bash
+  node tests/push_order.test.js
+  ```
+
 ---
 
 ## 三、滚动保留：只留最近 N 天
@@ -428,6 +450,10 @@ PY
 |---|---|---|
 | `frontend/app.js` | 新增 `bjDate`；时间显示和按天分组改为北京时间 | 二.4 |
 | `tests/pubtime.test.js` / `tests/frontend_scope.test.js` | 北京时间用例；抽取列表加 `bjDate` | 二.4 |
+| `frontend/app.js` | 新增 `cmpMsg` / `canAppend` / `mergeIntoWindow`：乱序推送按时间插回，不接在末尾 | 二.5 |
+| `tests/push_order.test.js`（新） / `tests/frontend_scope.test.js` | 推送顺序用例；`resyncWindow` 抽取列表加 `cmpMsg`、`mergeIntoWindow` | 二.5 |
+| `frontend/index.html` / `style.css` / `app.js` | 消息列表顶部浮动日期（`#day-float`）：显示已滚出顶部的最后一条日期分隔对应的日期，分隔本身还在屏幕上时隐藏；日期分隔加了 `data-ts`；合并双栏不显示（各栏本来就有吸顶日期）；页面缺这个元素时脚本自己补上 | — |
+| `backend/main.py` | 首页 `/` 也加 `Cache-Control: no-cache`。之前只有 `/assets/*` 有，浏览器会继续用缓存的旧 `index.html`，配上新 `app.js` 在初始化时报错，症状是左下角一直显示「连接中…」 | — |
 | `backend/retention.py`（新） | 保留期起点、清理、压缩、占用统计 | 三 |
 | `backend/settings.py` | 新增 `retention_days` / `image_max_side` / `image_quality`，默认关闭 | 三 |
 | `backend/pipeline.py` | 补抓过滤过期消息、翻到起点停止（只在 `retention_days > 0` 时生效） | 三 |

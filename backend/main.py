@@ -599,7 +599,9 @@ def _gids_param(params):
 
 
 async def idx(request):
-    return FileResponse(FRONTEND_DIR / "index.html")
+    # 和 /assets/* 一样 no-cache：否则浏览器按启发式缓存继续用旧 index.html，
+    # 新 app.js 找不到新加的元素就在初始化阶段报错（症状：左下角一直「连接中…」）。
+    return FileResponse(FRONTEND_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 async def favicon(request):

@@ -298,6 +298,21 @@ button { font-family: inherit; }
 }
 .day-sep span { padding: 2px 4px; }
 
+/* 顶部浮动日期：滚动时显示视口顶部消息所在的日期（高度 0，不占布局） */
+.day-float {
+  position: sticky; top: 0; height: 0; z-index: 6;
+  display: flex; justify-content: center; align-items: flex-start;   /* 父级高 0，不能拉伸子项 */
+  pointer-events: none;
+  transition: opacity .15s;
+}
+.day-float.off { opacity: 0; }
+.day-float span {
+  margin-top: 2px; padding: 3px 12px; border-radius: 12px;
+  background: var(--bg-elev); border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  color: var(--text-2); font-size: 12px; white-space: nowrap;
+}
+
 /* 消息行 */
 .msg {
   display: flex; gap: 10px; padding: 3px 8px 3px 6px;

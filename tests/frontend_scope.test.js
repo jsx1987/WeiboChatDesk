@@ -726,7 +726,7 @@ test("loadNewer：上下文模式带 after_id 续载", async () => {
 
 
 test("resyncWindow：补进窗口内部的消息（第 1、3 条之间补第 2 条）", async () => {
-  const c = makeCtx({ fns: ["scopeQS", "resyncWindow"] });
+  const c = makeCtx({ fns: ["scopeQS", "cmpMsg", "mergeIntoWindow", "resyncWindow"] });
   const m1 = item(111, 100), m3 = item(111, 300), m2 = item(111, 200);
   c.S.items = [m1, m3];
   c.S.mids = new Set([String(m1.mid), String(m3.mid)]);
@@ -739,7 +739,7 @@ test("resyncWindow：补进窗口内部的消息（第 1、3 条之间补第 2 �
 });
 
 test("resyncWindow：期间切群则整批丢弃", async () => {
-  const c = makeCtx({ fns: ["scopeQS", "resyncWindow"] });
+  const c = makeCtx({ fns: ["scopeQS", "cmpMsg", "mergeIntoWindow", "resyncWindow"] });
   const m1 = item(111, 100), m3 = item(111, 300);
   c.S.items = [m1];
   c.S.mids = new Set([String(m1.mid)]);
@@ -764,7 +764,7 @@ test("syncToastText：partial 不能显示成「已补齐」", async () => {
 
 
 test("resyncWindow：窗口 400 条时也能补到 300 条之外的空洞", async () => {
-  const c = makeCtx({ fns: ["scopeQS", "resyncWindow"] });
+  const c = makeCtx({ fns: ["scopeQS", "cmpMsg", "mergeIntoWindow", "resyncWindow"] });
   const all = [];
   for (let ts = 1001; ts <= 1400; ts++) all.push(item(111, ts));
   const hole = all.find((m) => m.ts === 1100);
@@ -783,7 +783,7 @@ test("resyncWindow：窗口 400 条时也能补到 300 条之外的空洞", asyn
 
 
 test("resyncWindow：窗口开头补入 2 条（与最早一条同毫秒）也要补齐", async () => {
-  const c = makeCtx({ fns: ["scopeQS", "resyncWindow"] });
+  const c = makeCtx({ fns: ["scopeQS", "cmpMsg", "mergeIntoWindow", "resyncWindow"] });
   const all = [];
   for (let ts = 1001; ts <= 1400; ts++) all.push(item(111, ts));
   c.S.items = all.slice();
