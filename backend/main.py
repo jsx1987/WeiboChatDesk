@@ -23,7 +23,7 @@ import time
 import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import quote as urlquote, urljoin, urlparse
+from urllib.parse import quote as urlquote, unquote, urljoin, urlparse
 
 import requests
 from starlette.applications import Starlette
@@ -769,7 +769,14 @@ async def api_quote_resolve(request):
         g_it = int(it.get("gid") or 0) or gid
         if not qid or not g_it or not text.strip() or not ts:
             return qid, None
-        key = quote_cache_key(g_it, full_text, ts, excl, clipped, full_len)
+        # 「图片」「微博」类引用没有原文，靠被回复人（回复正文开头的 @名字）定位；
+        # src 是消息自带的被引用消息 mid（网页版发的引用才有）。两者都要进缓存键
+        reply_to = str(it.get("to") or "")[:64] or None
+        src = str(it.get("src") or "")
+        src = src if src.isdigit() and len(src) <= 32 else None
+        key = quote_cache_key(g_it, full_text + ("\x00to=" + reply_to if reply_to else "")
+                              + ("\x00src=" + src if src else ""),
+                              ts, excl, clipped, full_len)
         hit, val = quote_cache_get(key, g_it)
         if hit:
             return qid, val
@@ -777,7 +784,7 @@ async def api_quote_resolve(request):
             ver = store.quote_version(g_it)
             try:
                 origin = await run_in_threadpool(
-                    store.resolve_quote_origin, g_it, text, ts, excl, clipped)
+                    store.resolve_quote_origin, g_it, text, ts, excl, clipped, reply_to, src)
                 err = None
             except Exception:
                 log.exception("quote resolve failed (gid=%s)", g_it)
@@ -1339,6 +1346,62 @@ async def media_file(request):
     if name:
         headers.update(_file_response_headers(name))
     return FileResponse(target, media_type=ctype, headers=headers)
+
+
+# 允许「用系统浏览器打开原文件」的扩展名。只放 HTML：系统的 open 遇到 .app/.command/.pkg
+# 这类文件会直接执行，群文件是别人发的，不能交给它。
+_OPEN_LOCAL_EXTS = {".html", ".htm"}
+EDGE_APP = "Microsoft Edge"
+
+
+def _open_local_target(url: str) -> Path | None:
+    """页面上的 /media/<rel> 链接 → 媒体目录内的真实文件；越界、不存在、类型不允许都返回 None。"""
+    path = urlparse(str(url or "")).path
+    if not path.startswith("/media/"):
+        return None
+    root = Path(CFG["media_root"]).resolve()
+    try:
+        target = (root / unquote(path[len("/media/"):])).resolve()
+        target.relative_to(root)
+    except Exception:
+        return None
+    if not target.is_file() or target.suffix.lower() not in _OPEN_LOCAL_EXTS:
+        return None
+    return target
+
+
+def _open_with_browser(target: Path) -> str:
+    """用系统浏览器打开本地文件，返回用的是哪个浏览器。"""
+    if sys.platform == "darwin":
+        has_edge = subprocess.run(["open", "-Ra", EDGE_APP], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL).returncode == 0
+        subprocess.run((["open", "-a", EDGE_APP] if has_edge else ["open"]) + [str(target)],
+                       check=True, timeout=15)
+        return EDGE_APP if has_edge else "默认浏览器"
+    webbrowser.open(target.as_uri())
+    return "默认浏览器"
+
+
+async def api_open_local(request):
+    """POST {"url": "/media/files/x.html?name=.."}：用系统浏览器打开原文件（不经过沙箱预览）。
+
+    沙箱预览禁止脚本，交互式的 HTML（测验、注音切换等）在里面不能用。
+    """
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    target = _open_local_target(body.get("url") if isinstance(body, dict) else "")
+    if target is None:
+        return JSONResponse({"error": "只能打开媒体目录里已下载的 .html 文件"}, status_code=400)
+    try:
+        app = await run_in_threadpool(_open_with_browser, target)
+    except Exception as e:
+        log.warning("open local file failed: %s (%s)", target, e)
+        return JSONResponse({"error": "打开失败：%s" % e}, status_code=500)
+    return JSONResponse({"ok": True, "app": app, "path": str(target)})
 
 
 _PROXY_ALLOW = ("sinaimg.cn", "sina.com.cn", "sina.com", "weibo.com", "weibo.cn",
@@ -2099,6 +2162,7 @@ routes = [
     Route("/api/cookie", api_cookie, methods=["GET", "POST"]),
     Route("/api/cookie/renew", api_cookie_renew, methods=["POST"]),
     Route("/api/cookie/reload", api_cookie_reload, methods=["POST"]),
+    Route("/api/open_local", api_open_local, methods=["POST"]),
     Route("/api/proxy", api_proxy),
     Route("/api/video", api_video),
     Route("/api/videoinfo", api_videoinfo),

@@ -453,6 +453,10 @@ PY
 | `frontend/app.js` | 新增 `cmpMsg` / `canAppend` / `mergeIntoWindow`：乱序推送按时间插回，不接在末尾 | 二.5 |
 | `tests/push_order.test.js`（新） / `tests/frontend_scope.test.js` | 推送顺序用例；`resyncWindow` 抽取列表加 `cmpMsg`、`mergeIntoWindow` | 二.5 |
 | `frontend/index.html` / `style.css` / `app.js` | 消息列表顶部浮动日期（`#day-float`）：显示已滚出顶部的最后一条日期分隔对应的日期，分隔本身还在屏幕上时隐藏；日期分隔加了 `data-ts`；合并双栏不显示（各栏本来就有吸顶日期）；页面缺这个元素时脚本自己补上 | — |
+| `backend/store.py` / `main.py` / `frontend/app.js` / `style.css` | 「图片」引用可点击：微博引用图片时只复制「图片」两个字，原来少于 4 个字的引用一律不反查。现在前端把被回复人（本层作者，或回复正文开头的 @名字）作为 `to` 传给 `/api/quote_resolve`，后端取这个人 1 天内最近的一张图片（没有被回复人就不猜）；引用里的 🖼 换成缩略图，点击看大图，↩ 跳到原消息。测试见 `tests/test_quote_resolve.py` 的 `ImageQuoteTest` | — |
+| `backend/store.py` / `main.py` / `frontend/app.js` / `style.css` | 「微博」引用可点击：① 网页版发的引用在 `raw_json` 的 `annotations.source_msg_id` 里带被引用消息的 mid，`enrich_row` 下发为 `quote_src`，反查时直接按 mid 精确定位（对文字引用同样生效，只用于最外层）；② 手机端发的不带，按被回复人找其 1 天内最近的微博分享（`media_type=14`），没有被回复人不猜。定位后「📰 微博」后面显示「作者：正文」，点击打开那条微博。测试见 `WeiboQuoteTest` | — |
+| `frontend/app.js` / `style.css` | 定位不了的「图片」引用（没有 mid、没有被回复人，或按被回复人没找到）也能点：灯箱里列出引用前 30 分钟群里的图片（最近的在前，最多 20 张），底部写「可能引用的图片 · 谁 几点」。实测引用的往往不是最近那张，所以不自动选、交给人翻。定位不了的「微博」引用同理：弹出引用前 1 小时群里分享过的微博（最多 8 条，「作者：正文 · 谁分享于几点」），点哪条打开哪条 | — |
+| `backend/main.py` / `frontend/app.js` | 本地 HTML 文件用系统浏览器打开原文件：`/media/files/` 下的 HTML 预览带沙箱 CSP（禁脚本），交互页面不能用。新增 `POST /api/open_local`，只允许媒体目录内已下载的 `.html/.htm`（`open` 遇到 `.app/.command` 会直接执行），拒绝跨站请求；有 Edge 用 Edge。前端点本地 HTML 卡片时调用它，⌘+点击仍走沙箱预览，失败时退回预览。测试见 `tests/test_open_local.py` | — |
 | `backend/main.py` | 首页 `/` 也加 `Cache-Control: no-cache`。之前只有 `/assets/*` 有，浏览器会继续用缓存的旧 `index.html`，配上新 `app.js` 在初始化时报错，症状是左下角一直显示「连接中…」 | — |
 | `backend/retention.py`（新） | 保留期起点、清理、压缩、占用统计 | 三 |
 | `backend/settings.py` | 新增 `retention_days` / `image_max_side` / `image_quality`，默认关闭 | 三 |

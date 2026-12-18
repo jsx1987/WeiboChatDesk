@@ -485,9 +485,90 @@ def _same_second_exact(conn, gid: int, frag: str, ts: int,
     return None
 
 
+# 引用图片/微博时，平台只复制「图片」「微博」这类类型名，没有原文可匹配。
+# 占位文字 → 原消息的 media_type（1=图片，14=微博分享）
+_QUOTE_MEDIA_PLACEHOLDERS = {
+    "图片": 1, "[图片]": 1, "分享图片": 1,
+    "微博": 14, "[微博]": 14, "分享微博": 14,
+}
+
+
+def _quote_source_mid(raw_json) -> str:
+    """网页版发的引用：annotations.source_msg_id 就是被引用消息的 mid（手机端不带）。"""
+    raw = _jload(raw_json or "", {}) or {}
+    info = raw.get("info") if isinstance(raw.get("info"), dict) else raw
+    ann = info.get("annotations") if isinstance(info, dict) else None
+    if isinstance(ann, str):
+        ann = _jload(ann, {})
+    src = ann.get("source_msg_id") if isinstance(ann, dict) else None
+    return str(src) if src and str(src).isdigit() else ""
+
+
+def _media_extras(r) -> dict:
+    """引用定位到图片/微博分享时，前端需要的缩略图或链接（普通文字消息不需要）。"""
+    if int(r["media_type"] or 0) not in _QUOTE_MEDIA_PLACEHOLDERS.values():
+        return {}
+    try:
+        m = enrich_row(r)
+    except Exception:
+        return {}
+    out = {}
+    if m.get("images"):
+        out["images"] = m["images"][:1]
+    cards = m.get("cards") or []
+    if cards and cards[0].get("url"):
+        c = cards[0]
+        out["link"] = c["url"]
+        title = c.get("title") or ""
+        if c.get("kind") == "weibo" and c.get("desc"):      # 微博卡片：title 只是作者名
+            title = (c["author"] + "：" if c.get("author") else "") + c["desc"]
+        out["link_title"] = re.sub(r"\s+", " ", title).strip()[:80]
+    return out
+
+
+def _resolve_by_mid(gid: int, mid: str, before_ts: int) -> dict | None:
+    """按 annotations.source_msg_id 精确取原消息（同群、不晚于引用时刻）。"""
+    conn = connect_ro()
+    try:
+        r = conn.execute(f"SELECT {_COLS} FROM messages WHERE gid=? AND mid=? AND created_at<=?",
+                         (gid, str(mid), before_ts)).fetchone()
+    finally:
+        conn.close()
+    if r is None:
+        return None
+    return _quote_payload(r, gid, exact=True, by_ref=True, **_media_extras(r))
+
+
+def _resolve_media_quote(gid: int, before_ts: int, exclude_mid: str | None,
+                         reply_to: str | None, media_type: int) -> dict | None:
+    """「图片」「微博」引用：取被回复人（reply_to）在引用前 1 天内最近的一条同类消息。
+
+    没有被回复人就不猜：同一时段可能好几个人都在发图、分享微博。
+    """
+    name = (reply_to or "").strip()
+    if not name:
+        return None
+    conn = connect_ro()
+    try:
+        rows = conn.execute(
+            f"SELECT {_COLS} FROM messages WHERE gid=? AND created_at<? AND created_at>=? "
+            "AND sender_name=? AND msg_type=321 AND media_type=? "
+            "ORDER BY created_at DESC, id DESC LIMIT 5",
+            (gid, before_ts, before_ts - 86400 * 1000, name, media_type)).fetchall()
+    finally:
+        conn.close()
+    for r in rows:
+        if exclude_mid and str(r["mid"]) == str(exclude_mid):
+            continue
+        return _quote_payload(r, gid, exact=False, media=True, **_media_extras(r))
+    return None
+
+
 def resolve_quote_origin(gid: int, text: str, before_ts: int,
                          exclude_mid: str | None = None,
-                         clipped: bool = False) -> dict | None:
+                         clipped: bool = False,
+                         reply_to: str | None = None,
+                         source_mid: str | None = None) -> dict | None:
     """在库内反查引用文本对应的原消息（同群、早于 before_ts、排除引用者本身）。
 
     仅回溯 90 天内（引用几乎都发生在当天~数天内）。
@@ -500,6 +581,14 @@ def resolve_quote_origin(gid: int, text: str, before_ts: int,
     近处消息会抢在"几天前的真正原文"前面。
     """
     frag = (text or "").strip()
+    # 消息自带被引用消息的 mid（网页版发的引用）：直接取，比任何文本匹配都准
+    if source_mid and str(source_mid) != str(exclude_mid or ""):
+        hit = _resolve_by_mid(gid, source_mid, before_ts)
+        if hit is not None:
+            return hit
+    if frag in _QUOTE_MEDIA_PLACEHOLDERS:
+        return _resolve_media_quote(gid, before_ts, exclude_mid, reply_to,
+                                    _QUOTE_MEDIA_PLACEHOLDERS[frag])
     if len(frag) < 4:
         return None
     exclude_mid = str(exclude_mid) if exclude_mid else None
@@ -974,6 +1063,15 @@ def enrich_row(row: sqlite3.Row, cfg: dict | None = None) -> dict:
         out["avatar"] = avatar
     except Exception:
         pass
+
+    # 网页版发的引用会带被引用消息的 mid（annotations.source_msg_id），引用反查可直接精确定位
+    if q.get("quote"):
+        try:
+            src = _quote_source_mid(d.get("raw_json"))
+            if src:
+                out["quote_src"] = src
+        except Exception:
+            pass
 
     # 微博分享（「我发布了新微博，快来围观吧！」）：官方网页版/客户端按**系统消息**显示——
     # 居中胶囊、不发头像，不是本人发言。msg_type=100 全库 2918 条、文本只有这一句，

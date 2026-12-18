@@ -178,6 +178,22 @@
   }
   // 浏览器能直接展示的类型（PDF 查看器 / HTML / 文本 / 图片 / 音视频）：
   // 点击在新标签打开；其余类型直接下载，避免先弹一个空白标签页再关掉。
+  // 用系统浏览器打开媒体目录里的原文件（后端只允许 .html/.htm）；失败时退回沙箱预览
+  async function openLocalFile(url, name) {
+    try {
+      const r = await fetch("/api/open_local", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) throw new Error(d.error || ("HTTP " + r.status));
+      toast(`已用${d.app || "浏览器"}打开：${name || ""}`);
+    } catch (e) {
+      toast(`没能打开原文件（${e.message}），改用安全预览`, 4000);
+      window.open(url, "_blank", "noopener");
+    }
+  }
+
   function fileViewable(name) {
     return /\.(pdf|html?|xhtml|txt|md|markdown|log|json|jsonl|xml|svg|png|jpe?g|gif|webp|bmp|ico|mp3|wav|ogg|m4a|flac|mp4|webm|m4v|mov)$/i
       .test(String(name || "").trim());
@@ -586,6 +602,7 @@
   // 裸文字在灰条里像个无名标签，配个图标才读得出「引用的是一张图片」。
   const Q_MEDIA_ICON = {
     "图片": "🖼", "[图片]": "🖼", "分享图片": "🖼",
+    "微博": "📰", "[微博]": "📰", "分享微博": "📰",
     "视频": "🎬", "[视频]": "🎬", "分享视频": "🎬",
     "语音": "🎙", "[语音]": "🎙", "分享语音": "🎙",
     "文件": "📄", "[文件]": "📄", "分享文件": "📄",
@@ -594,17 +611,31 @@
     "位置": "📍", "[位置]": "📍", "名片": "👤", "[名片]": "👤",
     "红包": "🧧", "[红包]": "🧧", "转账": "💰", "[转账]": "💰",
   };
+  function guessAttrs(gid, ts, mic) {
+    const kind = mic === "📰" ? "weibo" : "image";
+    const tip = kind === "weibo" ? "点击查看可能引用的微博" : "点击查看可能引用的图片";
+    return ` data-ggid="${esc(String(gid || ""))}" data-gts="${esc(String(ts || ""))}" data-gkind="${kind}" title="${tip}"`;
+  }
   // 引用块：ctx={gid,mid,ts} 供"跳转到原消息"使用；每层带独立跳转按钮
   // 每层结构（与原始文本顺序一致）：更内层的引用（被引用的消息）在上，本层作者+正文在下
-  function quoteHtml(q, depth, ctx) {
+  function quoteHtml(q, depth, ctx, replyText) {
     if (!q || depth > 5) return "";
     const qid = `${ctx.mid}:${depth}`;
-    const inner = quoteHtml(q.quote, depth + 1, ctx);
-    const author = q.author ? `<span class="q-author">${esc(q.author)}：</span>` : "";
     const qraw = String(q.text || "");
+    const inner = quoteHtml(q.quote, depth + 1, ctx, qraw);
+    const author = q.author ? `<span class="q-author">${esc(q.author)}：</span>` : "";
     const mic = Q_MEDIA_ICON[qraw.trim()];
+    // 「图片」「微博」引用没有原文可匹配：被回复人 = 本层作者，或者回复正文开头的 @名字（微博回复会自动带上）
+    const reply = depth === 0 ? String(ctx.own_text || "") : String(replyText || "");
+    const at = /^\s*@([^\s@:：,，]+)/.exec(reply);
+    const qto = (mic === "🖼" || mic === "📰") ? (q.author || (at ? at[1] : "")) : "";
+    // 网页版发的引用自带被引用消息的 mid（只对应最外层），后端可以直接精确定位
+    const qref = depth === 0 ? String(ctx.quote_src || "") : "";
+    // 图片/微博引用既没有 mid 也没有被回复人：定位不了，点击时列出引用前群里的候选让人自己挑
+    const qguess = (mic === "🖼" || mic === "📰") && !qto && !qref;
+    const gattr = qguess ? guessAttrs(ctx.gid, ctx.ts, mic) : "";
     const body = mic
-      ? `<span class="q-media"><span class="q-mi">${mic}</span>${esc(qraw.trim())}</span>`
+      ? `<span class="q-media${qguess ? " q-guess" : ""}"${gattr}><span class="q-mi">${mic}</span>${esc(qraw.trim())}</span>`
       : richText(qraw);
     // 截断状态显式交给后端：qlen 是引用正文的真实长度，qell=1 表示微博自己用「…」截过。
     // 末尾没有省略号也可能已经被我们 300 字/接口 200 字截断 —— 后端按 qlen 判断，不靠猜。
@@ -617,8 +648,8 @@
     // qtext 给匹配用（最多 300 码点，不 split emoji）；qfull 只在超过 300 时带全文，供缓存键用
     const qattr = qcp.slice(0, 300).join("");
     const qfull = qcp.length > 300 ? qtext : "";
-    const jbtn = (qtext.trim().length >= 4)
-      ? `<button type="button" class="q-jump" data-qid="${esc(qid)}" data-qtext="${esc(qattr)}" ` +
+    const jbtn = (qtext.trim().length >= 4 || qto || qref)
+      ? `<button type="button" class="q-jump" data-qid="${esc(qid)}" data-qtext="${esc(qattr)}" data-qto="${esc(qto)}" data-qref="${esc(qref)}" ` +
         `data-qlen="${qcp.length}" data-qell="${ell}" data-qfull="${esc(qfull)}" ` +
         `data-qts="${ctx.ts}" data-qgid="${ctx.gid}" data-qsrc="${esc(String(ctx.mid))}" ` +
         `title="${esc(jtitle)}" aria-label="${esc(jtitle)}">↩</button>`
@@ -782,9 +813,17 @@
         }
       } else { a.classList.add("disabled"); }
       const ext = (f.name.split(".").pop() || "?").toUpperCase().slice(0, 4);
+      // 本地 HTML：沙箱预览禁止脚本，交互页面用不了 → 让本地服务用系统浏览器打开原文件
+      const localHtml = !!(f.local && /^\/media\/[^?#]*\.html?(?:[?#]|$)/i.test(f.url || ""));
       const hint = !f.url ? "文件尚未保存到本地"
+        : localHtml ? "本地文件 · 点击用浏览器打开原文件（⌘+点击：安全预览）"
         : viewable ? (f.local ? "本地文件 · 点击在浏览器中打开" : "在线获取 · 点击在浏览器中打开")
         : (f.local ? "本地文件 · 点击下载" : "在线获取 · 点击下载");
+      if (localHtml) a.addEventListener("click", (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;   // 修饰键：保留原来的沙箱预览
+        e.preventDefault();
+        openLocalFile(f.url, f.name);
+      });
       a.innerHTML = `<span class="f-icon">${esc(ext)}</span>
         <span><div class="f-name">${esc(f.name)}</div>
         <div class="f-hint">${hint}</div></span>`;
@@ -4203,6 +4242,8 @@
       qlen: Number(btn.dataset.qlen || 0),
       ell: btn.dataset.qell === "1" ? 1 : 0,
       full: btn.dataset.qfull || "",
+      to: btn.dataset.qto || "",               // 「图片」「微博」引用的被回复人
+      src: btn.dataset.qref || "",             // 消息自带的被引用消息 mid（网页版引用）
     };
   }
 
@@ -4313,8 +4354,49 @@
           btn.title = `跳转到 ${who}的原消息：${peek}${(btn.dataset.qtext || "").length > 16 ? "…" : ""}`;
         }
       }
-      if (!origin) return;
+      if (!origin) {
+        // 「图片」「微博」引用按被回复人也没找到：退回「列出候选」
+        const gm = body && body.querySelector(":scope > .q-text > .q-media");
+        const gmi = gm && gm.querySelector(".q-mi");
+        if (btn && gmi && !gm.classList.contains("q-guess") &&
+            (gmi.textContent === "🖼" || gmi.textContent === "📰")) {
+          const kind = gmi.textContent === "📰" ? "weibo" : "image";
+          gm.classList.add("q-guess");
+          gm.dataset.ggid = btn.dataset.qgid || "";
+          gm.dataset.gts = btn.dataset.qts || "";
+          gm.dataset.gkind = kind;
+          gm.title = kind === "weibo" ? "点击查看可能引用的微博" : "点击查看可能引用的图片";
+        }
+        return;
+      }
       block.classList.add("q-resolved");
+      // 「图片」引用定位到了原图：🖼 换成缩略图，点开看大图
+      const qimg = origin.images && origin.images[0];
+      const media = body && body.querySelector(":scope > .q-text > .q-media");
+      if (qimg && media && !media.querySelector(".q-thumb")) {
+        const img = el("img", "q-thumb");
+        img.src = qimg; img.loading = "lazy"; img.alt = "[图片]";
+        img.title = "点击查看大图";
+        img.addEventListener("click", (e) => { e.stopPropagation(); showLightbox(qimg, null, null); });
+        const mi = media.querySelector(".q-mi");
+        if (mi) mi.replaceWith(img); else media.prepend(img);
+        if (listEl.contains(block)) grew = true;
+      }
+      // 「微博」引用定位到了原分享：点击直接打开那条微博，后面带上标题
+      if (!qimg && origin.link && media && !media.classList.contains("q-link")) {
+        media.classList.add("q-link");
+        media.title = "打开这条微博" + (origin.link_title ? "：" + origin.link_title : "");
+        media.addEventListener("click", (e) => {
+          e.stopPropagation();
+          window.open(origin.link, "_blank", "noopener");
+        });
+        if (origin.link_title) {
+          const t = el("span", "q-ltitle");
+          t.textContent = origin.link_title;
+          media.appendChild(t);
+          if (listEl.contains(block)) grew = true;
+        }
+      }
       if (body && !body.querySelector(":scope > .q-author")) {
         const a = el("span", "q-author q-inferred");
         a.textContent = (origin.sender_name || "未知") + "：";
@@ -4566,6 +4648,72 @@
       updateJumpBack();
     } finally { jumpBusy = false; }
   }
+
+  // 定位不了的「图片」引用：把引用前 30 分钟群里的图片（最近的在前）放进灯箱，左右翻找
+  async function showQuoteImageGuesses(span) {
+    const gid = span.dataset.ggid, ts = Number(span.dataset.gts || 0);
+    if (!gid || !ts) return;
+    let items = [];
+    try {
+      const d = await api(`/api/messages?gid=${gid}&before_ts=${ts}&limit=200`);
+      items = (d.items || []).filter((m) => m.kind === "image" && m.images && m.images.length &&
+                                            m.ts >= ts - 30 * 60000);
+    } catch (e) {}
+    if (!items.length) { toast("引用前 30 分钟内群里没有图片，找不到被引用的那张"); return; }
+    items.sort((a, b) => b.ts - a.ts);
+    lbGal.items = items.slice(0, 20).map((m) => ({
+      el: null, url: m.images[0], live: null,
+      cap: `可能引用的图片 · ${m.sender_name || "未知"} ${fmtTime(m.ts)}`,
+    }));
+    lbGal.idx = 0;
+    lbUpdateChrome();
+    lbLoad(lbGal.items[0].url, null);
+  }
+  // 定位不了的「微博」引用：弹出引用前 1 小时群里分享过的微博，点哪条打开哪条
+  let qwPop = null;
+  function closeQuoteWeiboGuesses() { if (qwPop) { qwPop.remove(); qwPop = null; } }
+  async function showQuoteWeiboGuesses(span) {
+    closeQuoteWeiboGuesses();
+    const gid = span.dataset.ggid, ts = Number(span.dataset.gts || 0);
+    if (!gid || !ts) return;
+    let items = [];
+    try {
+      const d = await api(`/api/messages?gid=${gid}&before_ts=${ts}&limit=300`);
+      items = (d.items || []).filter((m) => m.cards && m.cards[0] && m.cards[0].url &&
+                                            m.ts >= ts - 60 * 60000);
+    } catch (e) {}
+    if (!items.length) { toast("引用前 1 小时内群里没有分享过微博，找不到被引用的那条"); return; }
+    items.sort((a, b) => b.ts - a.ts);
+    const pop = el("div", "qw-pop");
+    pop.appendChild(el("div", "qw-head", "可能引用的微博（引用前 1 小时内的分享，最近的在上）"));
+    items.slice(0, 8).forEach((m) => {
+      const c = m.cards[0];
+      const text = String(c.kind === "weibo" && c.desc ? (c.author ? c.author + "：" : "") + c.desc
+                                                       : (c.title || c.url)).replace(/\s+/g, " ");
+      const a = el("a", "qw-item");
+      a.href = c.url; a.target = "_blank"; a.rel = "noopener";
+      a.innerHTML = `<div class="qw-text">${esc(text.slice(0, 90))}</div>` +
+        `<div class="qw-meta">${esc(m.sender_name || "未知")} 分享于 ${esc(fmtTime(m.ts))}</div>`;
+      a.addEventListener("click", () => closeQuoteWeiboGuesses());
+      pop.appendChild(a);
+    });
+    document.body.appendChild(pop);
+    const r = span.getBoundingClientRect();
+    const w = pop.offsetWidth, h = pop.offsetHeight;
+    pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8)) + "px";
+    pop.style.top = (r.bottom + 6 + h > window.innerHeight ? Math.max(8, r.top - h - 6) : r.bottom + 6) + "px";
+    qwPop = pop;
+  }
+  document.addEventListener("click", (e) => {
+    if (qwPop && !qwPop.contains(e.target)) closeQuoteWeiboGuesses();
+    const g = e.target.closest && e.target.closest(".q-media.q-guess");
+    if (!g) return;
+    e.preventDefault(); e.stopPropagation();
+    if (g.dataset.gkind === "weibo") showQuoteWeiboGuesses(g);
+    else showQuoteImageGuesses(g);
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeQuoteWeiboGuesses(); });
+  sc.addEventListener("scroll", closeQuoteWeiboGuesses, { passive: true });
 
   // 引用跳转按钮统一在 document 上委托：消息列表和撤回存档气泡共用一套逻辑，
   // 一次点击只触发一次导航（jumpBusy 兜住双击/连点）。
@@ -5956,9 +6104,10 @@
     $("lb-prev").classList.toggle("disabled", i <= 0);
     $("lb-next").classList.toggle("disabled", i >= n - 1);
     const cnt = $("lb-count");
-    cnt.classList.toggle("hidden", !multi);
-    cnt.textContent = multi ? (i + 1) + " / " + n : "";
     const it = lbGal.items[i];
+    const cap = it && it.cap ? it.cap : "";          // 说明文字（如「可能引用的图片 · 谁 几点」）
+    cnt.classList.toggle("hidden", !multi && !cap);
+    cnt.textContent = (multi ? (i + 1) + " / " + n : "") + (cap ? (multi ? " · " : "") + cap : "");
     $("lb-jump").classList.toggle("hidden", !(it && it.el && it.el.closest(".msg, .msg-system")));
   }
   function lbNav(d) {
